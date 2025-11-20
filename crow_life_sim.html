@@ -1,0 +1,741 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Crow Life-Sim</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no" />
+  <style>
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: #101418;
+      color: #f5f5f5;
+      font-family: system-ui, sans-serif;
+      overscroll-behavior: none;
+      touch-action: none;
+    }
+    #game-container {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: flex-start;
+      height: 100vh;
+    }
+    #game {
+      background: #1d2a30;
+      touch-action: none;
+      image-rendering: pixelated;
+      max-width: 100vw;
+      max-height: 70vh;
+    }
+    #hud {
+      width: 100%;
+      max-width: 800px;
+      padding: 4px 8px;
+      box-sizing: border-box;
+      font-size: 12px;
+    }
+    #buttons {
+      width: 100%;
+      max-width: 800px;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
+      padding: 4px 8px 8px;
+      box-sizing: border-box;
+      justify-content: center;
+    }
+    button.action {
+      flex: 1 1 calc(33% - 8px);
+      min-width: 90px;
+      padding: 6px 4px;
+      font-size: 11px;
+      border-radius: 6px;
+      border: none;
+      background: #283845;
+      color: #f5f5f5;
+    }
+    button.action:active {
+      background: #3c5566;
+    }
+    #message {
+      text-align: center;
+      font-size: 13px;
+      margin-bottom: 2px;
+      min-height: 16px;
+    }
+  </style>
+</head>
+<body>
+  <div id="game-container">
+    <canvas id="game" width="800" height="450"></canvas>
+    <div id="hud">
+      <div id="message"></div>
+      <div id="status"></div>
+    </div>
+    <div id="buttons">
+      <button class="action" id="btn-pick">Pick / Drop</button>
+      <button class="action" id="btn-build">Build / Repair Nest</button>
+      <button class="action" id="btn-cache">Cache Food</button>
+      <button class="action" id="btn-attack">Attack</button>
+      <button class="action" id="btn-caw">Caw / Call</button>
+      <button class="action" id="btn-feed">Feed Chicks</button>
+    </div>
+  </div>
+
+  <script>
+    const canvas = document.getElementById("game");
+    const ctx = canvas.getContext("2d");
+
+    const messageEl = document.getElementById("message");
+    const statusEl = document.getElementById("status");
+
+    // --- Game State ---
+    const world = {
+      width: 800,
+      height: 450
+    };
+
+    const crow = {
+      x: 400,
+      y: 300,
+      r: 10,
+      speed: 110, // px per second
+      targetX: 400,
+      targetY: 300,
+      carrying: null, // "twig" | "food"
+      health: 3,
+      hunger: 0,
+      hungerTimer: 0,
+      hasNest: false,
+      nestLevel: 0,
+      hasMate: false,
+      chicksFed: 0,
+      cachedFood: 0
+    };
+
+    const nestSite = {
+      x: 150,
+      y: 120,
+      built: false,
+      level: 0,
+      maxLevel: 2
+    };
+
+    const cacheRock = {
+      x: 650,
+      y: 350,
+      r: 18
+    };
+
+    const mate = {
+      x: 180,
+      y: 90,
+      r: 10,
+      active: false
+    };
+
+    const predators = [
+      { x: 700, y: 120, r: 14, vx: -40, vy: 0, cooldown: 0 }
+    ];
+
+    const twigs = [];
+    const foods = [];
+
+    const maxTwigs = 8;
+    const maxFood = 8;
+
+    const game = {
+      time: 0,
+      lastSpawnTwig: 0,
+      lastSpawnFood: 0,
+      state: "playing", // "playing" | "won" | "lost"
+      stateTimer: 0
+    };
+
+    function randRange(min, max) {
+      return Math.random() * (max - min) + min;
+    }
+
+    function spawnTwig() {
+      if (twigs.length >= maxTwigs) return;
+      twigs.push({
+        x: randRange(60, world.width - 60),
+        y: randRange(200, world.height - 80),
+        r: 7
+      });
+    }
+
+    function spawnFood() {
+      if (foods.length >= maxFood) return;
+      foods.push({
+        x: randRange(60, world.width - 60),
+        y: randRange(80, world.height - 60),
+        r: 6,
+        type: Math.random() < 0.5 ? "insect" : "scrap"
+      });
+    }
+
+    // initial spawns
+    for (let i = 0; i < 5; i++) spawnTwig();
+    for (let i = 0; i < 5; i++) spawnFood();
+
+    function dist(a, b) {
+      const dx = a.x - b.x;
+      const dy = a.y - b.y;
+      return Math.sqrt(dx * dx + dy * dy);
+    }
+
+    function showMessage(text) {
+      messageEl.textContent = text;
+    }
+
+    // --- Input Handling (Tap to move / interact) ---
+    function getCanvasCoords(clientX, clientY) {
+      const rect = canvas.getBoundingClientRect();
+      const scaleX = canvas.width / rect.width;
+      const scaleY = canvas.height / rect.height;
+      return {
+        x: (clientX - rect.left) * scaleX,
+        y: (clientY - rect.top) * scaleY
+      };
+    }
+
+    function handlePointerDown(clientX, clientY) {
+      if (game.state !== "playing") return;
+      const p = getCanvasCoords(clientX, clientY);
+      // Check for object tap
+      const tapRadius = 18;
+
+      // Twig
+      for (const twig of twigs) {
+        if (Math.hypot(p.x - twig.x, p.y - twig.y) <= tapRadius) {
+          tryInteractWith("twig", twig);
+          return;
+        }
+      }
+
+      // Food
+      for (const food of foods) {
+        if (Math.hypot(p.x - food.x, p.y - food.y) <= tapRadius) {
+          tryInteractWith("food", food);
+          return;
+        }
+      }
+
+      // Nest
+      if (Math.hypot(p.x - nestSite.x, p.y - nestSite.y) <= 28) {
+        tryInteractWith("nest", nestSite);
+        return;
+      }
+
+      // Mate
+      if (mate.active && Math.hypot(p.x - mate.x, p.y - mate.y) <= mate.r + tapRadius) {
+        tryInteractWith("mate", mate);
+        return;
+      }
+
+      // Predator
+      for (const pred of predators) {
+        if (Math.hypot(p.x - pred.x, p.y - pred.y) <= tapRadius + pred.r) {
+          tryInteractWith("predator", pred);
+          return;
+        }
+      }
+
+      // Cache rock
+      if (Math.hypot(p.x - cacheRock.x, p.y - cacheRock.y) <= cacheRock.r + tapRadius) {
+        tryInteractWith("cache", cacheRock);
+        return;
+      }
+
+      // Otherwise: move
+      crow.targetX = p.x;
+      crow.targetY = p.y;
+      showMessage("Flying to new spot...");
+    }
+
+    canvas.addEventListener("mousedown", (e) => {
+      handlePointerDown(e.clientX, e.clientY);
+    });
+
+    canvas.addEventListener("touchstart", (e) => {
+      e.preventDefault();
+      const t = e.changedTouches[0];
+      handlePointerDown(t.clientX, t.clientY);
+    }, { passive: false });
+
+    // --- Interaction helpers ---
+    function isNearCrow(obj, radius = 26) {
+      return dist(crow, obj) <= radius;
+    }
+
+    function tryInteractWith(kind, obj) {
+      if (!isNearCrow(obj)) {
+        // move toward it
+        crow.targetX = obj.x;
+        crow.targetY = obj.y;
+        showMessage("Getting closer...");
+        return;
+      }
+
+      switch (kind) {
+        case "twig":
+          doPickTwig(obj);
+          break;
+        case "food":
+          doPickFood(obj);
+          break;
+        case "nest":
+          showMessage("Use 'Build / Repair Nest' or 'Feed Chicks' near the nest.");
+          break;
+        case "mate":
+          if (!crow.hasMate) {
+            crow.hasMate = true;
+            showMessage("You found a mate! Bring food to the nest to feed your chicks.");
+          }
+          break;
+        case "predator":
+          showMessage("Use 'Attack' to drive off the predator.");
+          break;
+        case "cache":
+          showMessage("Use 'Cache Food' to store food here.");
+          break;
+      }
+    }
+
+    // --- Action button behaviors ---
+    function doPickTwig(twig) {
+      if (crow.carrying && crow.carrying !== "twig") {
+        showMessage("Drop your food first.");
+        return;
+      }
+      // remove twig from world
+      const idx = twigs.indexOf(twig);
+      if (idx >= 0) twigs.splice(idx, 1);
+      crow.carrying = "twig";
+      showMessage("Picked up a twig.");
+    }
+
+    function doPickFood(food) {
+      if (crow.carrying && crow.carrying !== "food") {
+        showMessage("Drop your twig first.");
+        return;
+      }
+      const idx = foods.indexOf(food);
+      if (idx >= 0) foods.splice(idx, 1);
+      crow.carrying = "food";
+      showMessage("Got some food.");
+    }
+
+    function actionPickDrop() {
+      if (game.state !== "playing") return;
+      // Try context-sensitive pick if near something
+      let nearestTwig = null, nearestFood = null;
+      for (const twig of twigs) {
+        if (isNearCrow(twig, 24)) { nearestTwig = twig; break; }
+      }
+      for (const food of foods) {
+        if (isNearCrow(food, 24)) { nearestFood = food; break; }
+      }
+
+      if (!crow.carrying) {
+        if (nearestTwig) return doPickTwig(nearestTwig);
+        if (nearestFood) return doPickFood(nearestFood);
+        showMessage("Nothing to pick up here.");
+      } else {
+        // Drop item
+        if (crow.carrying === "twig") {
+          twigs.push({ x: crow.x, y: crow.y, r: 7 });
+          showMessage("Dropped a twig.");
+        } else if (crow.carrying === "food") {
+          foods.push({ x: crow.x, y: crow.y, r: 6, type: "scrap" });
+          showMessage("Dropped some food.");
+        }
+        crow.carrying = null;
+      }
+    }
+
+    function actionBuildNest() {
+      if (game.state !== "playing") return;
+      if (!isNearCrow(nestSite, 40)) {
+        showMessage("Get closer to the nest tree.");
+        return;
+      }
+      if (crow.carrying !== "twig") {
+        showMessage("Bring twigs to build the nest.");
+        return;
+      }
+      crow.carrying = null;
+      if (!nestSite.built) {
+        nestSite.built = true;
+        nestSite.level = 1;
+        crow.hasNest = true;
+        showMessage("Nest built! Call a mate with 'Caw / Call'.");
+      } else if (nestSite.level < nestSite.maxLevel) {
+        nestSite.level++;
+        showMessage("Nest upgraded to level " + nestSite.level + "!");
+      } else {
+        showMessage("Nest is sturdy enough.");
+      }
+    }
+
+    function actionCacheFood() {
+      if (game.state !== "playing") return;
+      if (crow.carrying !== "food") {
+        showMessage("You need to be carrying food to cache it.");
+        return;
+      }
+      if (!isNearCrow(cacheRock, 32)) {
+        showMessage("Move near the flat rock to cache food.");
+        return;
+      }
+      crow.carrying = null;
+      crow.cachedFood++;
+      showMessage("Cached some food. Stored: " + crow.cachedFood);
+    }
+
+    function actionAttack() {
+      if (game.state !== "playing") return;
+      let hit = false;
+      for (const pred of predators) {
+        if (dist(crow, pred) < crow.r + pred.r + 10) {
+          // Knock predator away
+          pred.vx = (pred.x - crow.x) * 1.5;
+          pred.vy = (pred.y - crow.y) * 1.5;
+          pred.cooldown = 3;
+          hit = true;
+        }
+      }
+      if (hit) {
+        showMessage("You dive-bomb the predator and drive it off!");
+        // playCrowCall(); // <- hook audio here if you want
+      } else {
+        showMessage("No predator close enough to attack.");
+      }
+    }
+
+    function actionCaw() {
+      if (game.state !== "playing") return;
+      if (!nestSite.built) {
+        showMessage("Build a nest first, then call for a mate.");
+        return;
+      }
+      if (!mate.active) {
+        mate.active = true;
+        showMessage("You call out... a potential mate appears near the nest.");
+      } else {
+        showMessage("You caw to your family.");
+      }
+      // playCrowCall(); // optional audio hook
+    }
+
+    function actionFeedChicks() {
+      if (game.state !== "playing") return;
+      if (!crow.hasNest || !crow.hasMate || !nestSite.built) {
+        showMessage("You need a nest and a mate before feeding chicks.");
+        return;
+      }
+      if (!isNearCrow(nestSite, 40)) {
+        showMessage("Bring food back to the nest.");
+        return;
+      }
+      if (crow.carrying !== "food" && crow.cachedFood <= 0) {
+        showMessage("You have no food. Hunt or use cached food.");
+        return;
+      }
+
+      if (crow.carrying === "food") {
+        crow.carrying = null;
+      } else if (crow.cachedFood > 0) {
+        crow.cachedFood--;
+      }
+
+      crow.chicksFed++;
+      showMessage("You feed your chicks. Total meals: " + crow.chicksFed);
+
+      if (crow.chicksFed >= 5) {
+        game.state = "won";
+        game.stateTimer = 0;
+        showMessage("Your chicks are strong enough to fly!");
+      }
+    }
+
+    // Wire buttons
+    document.getElementById("btn-pick").onclick = actionPickDrop;
+    document.getElementById("btn-build").onclick = actionBuildNest;
+    document.getElementById("btn-cache").onclick = actionCacheFood;
+    document.getElementById("btn-attack").onclick = actionAttack;
+    document.getElementById("btn-caw").onclick = actionCaw;
+    document.getElementById("btn-feed").onclick = actionFeedChicks;
+
+    // --- Update & Render ---
+    let lastTime = performance.now();
+
+    function update(dt) {
+      if (game.state !== "playing") {
+        game.stateTimer += dt;
+        return;
+      }
+      game.time += dt;
+
+      // Crow movement toward target
+      const dx = crow.targetX - crow.x;
+      const dy = crow.targetY - crow.y;
+      const d = Math.sqrt(dx * dx + dy * dy);
+      if (d > 2) {
+        const v = crow.speed * dt;
+        const step = Math.min(v, d);
+        crow.x += (dx / d) * step;
+        crow.y += (dy / d) * step;
+      }
+
+      // Clamp to world
+      crow.x = Math.max(10, Math.min(world.width - 10, crow.x));
+      crow.y = Math.max(10, Math.min(world.height - 10, crow.y));
+
+      // Spawn resources over time
+      game.lastSpawnTwig += dt;
+      game.lastSpawnFood += dt;
+      if (game.lastSpawnTwig > 4) {
+        spawnTwig();
+        game.lastSpawnTwig = 0;
+      }
+      if (game.lastSpawnFood > 3) {
+        spawnFood();
+        game.lastSpawnFood = 0;
+      }
+
+      // Predator behavior
+      for (const pred of predators) {
+        if (pred.cooldown > 0) {
+          pred.cooldown -= dt;
+          pred.x += pred.vx * dt;
+          pred.y += pred.vy * dt;
+          // slow down over time
+          pred.vx *= 0.95;
+          pred.vy *= 0.95;
+        } else {
+          // Simple patrolling toward nest / crow
+          const target = Math.random() < 0.5 ? nestSite : crow;
+          const pdx = target.x - pred.x;
+          const pdy = target.y - pred.y;
+          const pd = Math.sqrt(pdx * pdx + pdy * pdy) || 1;
+          const speed = 35;
+          pred.x += (pdx / pd) * speed * dt;
+          pred.y += (pdy / pd) * speed * dt;
+        }
+
+        // Clamp
+        pred.x = Math.max(20, Math.min(world.width - 20, pred.x));
+        pred.y = Math.max(20, Math.min(world.height - 20, pred.y));
+
+        // Collision with crow
+        if (dist(crow, pred) < crow.r + pred.r) {
+          crow.health -= 1;
+          pred.cooldown = 2;
+          pred.vx = (pred.x - crow.x) * 2;
+          pred.vy = (pred.y - crow.y) * 2;
+          showMessage("You were scratched by a predator!");
+          if (crow.health <= 0) {
+            game.state = "lost";
+            game.stateTimer = 0;
+            showMessage("You were driven off. The territory is lost.");
+          }
+        }
+      }
+
+      // Hunger over time
+      crow.hungerTimer += dt;
+      if (crow.hungerTimer > 8) {
+        crow.hungerTimer = 0;
+        crow.hunger = Math.min(5, crow.hunger + 1);
+        if (crow.hunger >= 5) {
+          game.state = "lost";
+          showMessage("Hunger overwhelms you. The attempt fails.");
+        }
+      }
+
+      // Auto-eat if carrying food
+      if (crow.hunger > 0 && crow.carrying === "food") {
+        crow.hunger = Math.max(0, crow.hunger - 2);
+        crow.carrying = null;
+        showMessage("You eat some of your food and feel better.");
+      }
+
+      // Status text
+      statusEl.textContent =
+        `Health: ${crow.health}  |  Hunger: ${crow.hunger}/5  |  Nest: ` +
+        `${nestSite.built ? "Lv." + nestSite.level : "None"}  |  Mate: ` +
+        `${crow.hasMate ? "Yes" : "No"}  |  Cached Food: ${crow.cachedFood}  |  Chicks Fed: ${crow.chicksFed}/5`;
+    }
+
+    function drawBackground() {
+      // Sky gradient
+      const sky = ctx.createLinearGradient(0, 0, 0, world.height);
+      sky.addColorStop(0, "#203044");
+      sky.addColorStop(1, "#182520");
+      ctx.fillStyle = sky;
+      ctx.fillRect(0, 0, world.width, world.height);
+
+      // Urban edge: simple road
+      ctx.fillStyle = "#3b3b3b";
+      ctx.fillRect(0, world.height - 70, world.width, 70);
+      ctx.fillStyle = "#555";
+      for (let x = 40; x < world.width; x += 80) {
+        ctx.fillRect(x, world.height - 36, 40, 4);
+      }
+
+      // Trees
+      function drawTree(x, y) {
+        ctx.fillStyle = "#4e3622";
+        ctx.fillRect(x - 6, y, 12, 60);
+        ctx.fillStyle = "#214b36";
+        ctx.beginPath();
+        ctx.arc(x, y, 30, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      drawTree(140, 150);
+      drawTree(300, 130);
+      drawTree(520, 140);
+    }
+
+    function draw() {
+      ctx.clearRect(0, 0, world.width, world.height);
+      drawBackground();
+
+      // Nest site
+      ctx.save();
+      ctx.translate(nestSite.x, nestSite.y);
+      ctx.fillStyle = "#654321";
+      ctx.beginPath();
+      ctx.arc(0, 0, 14 + nestSite.level * 3, 0, Math.PI * 2);
+      ctx.fill();
+      if (!nestSite.built) {
+        ctx.strokeStyle = "#deb887";
+        ctx.beginPath();
+        ctx.moveTo(-10, 4);
+        ctx.lineTo(10, 4);
+        ctx.stroke();
+      } else {
+        ctx.fillStyle = "#deb887";
+        ctx.beginPath();
+        ctx.arc(0, 0, 10 + nestSite.level * 2, Math.PI, 0);
+        ctx.fill();
+      }
+      ctx.restore();
+
+      // Cache rock
+      ctx.fillStyle = "#444";
+      ctx.beginPath();
+      ctx.arc(cacheRock.x, cacheRock.y, cacheRock.r, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Twigs
+      ctx.strokeStyle = "#c0a070";
+      ctx.lineWidth = 2;
+      for (const twig of twigs) {
+        ctx.beginPath();
+        ctx.moveTo(twig.x - twig.r, twig.y);
+        ctx.lineTo(twig.x + twig.r, twig.y);
+        ctx.stroke();
+      }
+
+      // Food
+      for (const food of foods) {
+        ctx.fillStyle = food.type === "insect" ? "#88c057" : "#d4b35f";
+        ctx.beginPath();
+        ctx.arc(food.x, food.y, food.r, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      // Mate
+      if (mate.active) {
+        drawCrowSprite(mate.x, mate.y, true);
+      }
+
+      // Predators
+      for (const pred of predators) {
+        ctx.save();
+        ctx.translate(pred.x, pred.y);
+        ctx.fillStyle = "#222";
+        ctx.beginPath();
+        ctx.ellipse(0, 0, pred.r + 4, pred.r, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = "#aa0000";
+        ctx.beginPath();
+        ctx.arc(4, -4, 3, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      }
+
+      // Crow
+      drawCrowSprite(crow.x, crow.y, false, crow.carrying);
+    }
+
+    function drawCrowSprite(x, y, isMate, carrying) {
+      ctx.save();
+      ctx.translate(x, y);
+      // Body
+      ctx.fillStyle = isMate ? "#333" : "#111";
+      ctx.beginPath();
+      ctx.ellipse(0, 0, 14, 10, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Head
+      ctx.beginPath();
+      ctx.arc(10, -6, 6, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Beak
+      ctx.fillStyle = "#c2a15a";
+      ctx.beginPath();
+      ctx.moveTo(15, -6);
+      ctx.lineTo(22, -4);
+      ctx.lineTo(15, -2);
+      ctx.closePath();
+      ctx.fill();
+
+      // Eye
+      ctx.fillStyle = "#eee";
+      ctx.beginPath();
+      ctx.arc(12, -7, 2, 0, Math.PI * 2);
+      ctx.fill();
+
+      if (!isMate) {
+        // carried item
+        if (carrying === "twig") {
+          ctx.strokeStyle = "#c0a070";
+          ctx.lineWidth = 2;
+          ctx.beginPath();
+          ctx.moveTo(18, -4);
+          ctx.lineTo(26, -4);
+          ctx.stroke();
+        } else if (carrying === "food") {
+          ctx.fillStyle = "#d4b35f";
+          ctx.beginPath();
+          ctx.arc(20, -4, 3, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+
+      ctx.restore();
+    }
+
+    function loop(now) {
+      const dt = (now - lastTime) / 1000;
+      lastTime = now;
+      update(dt);
+      draw();
+      requestAnimationFrame(loop);
+    }
+
+    showMessage("Tap to move. Build a nest, find a mate, and feed your chicks!");
+
+    requestAnimationFrame((t) => {
+      lastTime = t;
+      requestAnimationFrame(loop);
+    });
+  </script>
+</body>
+</html>
